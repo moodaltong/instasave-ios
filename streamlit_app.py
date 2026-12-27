@@ -624,3 +624,108 @@ if st.session_state.history:
     with st.expander(f"📂 이번 세션 최근 기록 ({len(st.session_state.history)})"):
         for h in st.session_state.history:
             st.markdown(f"- **{h['author']}** ({h['meta']}) · `{h['fetched_at']}`  \n  {h['url']}")
+
+# ================= 10. 맨 위로 플로팅 버튼 =================
+SCROLL_TOP_BTN_HTML = """
+<script>
+(function () {
+    const doc = window.parent.document;
+    const win = window.parent;
+
+    // 스트림릿 재실행 시 버튼 중복 생성 방지
+    if (doc.getElementById('instasave-scroll-top-btn')) return;
+
+    // iOS 글래스 스타일 주입 (우측 하단 스트림릿 배지 위쪽에 배치)
+    const style = doc.createElement('style');
+    style.id = 'instasave-scroll-top-style';
+    style.textContent = `
+        #instasave-scroll-top-btn {
+            position: fixed;
+            right: 18px;
+            bottom: 84px;
+            z-index: 99999;
+            width: 46px;
+            height: 46px;
+            border-radius: 50%;
+            border: 1px solid rgba(128, 128, 128, 0.25);
+            background: rgba(255, 255, 255, 0.85);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            color: #1c1c1e;
+            font-size: 20px;
+            font-weight: 700;
+            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            opacity: 0;
+            pointer-events: none;
+            transform: translateY(12px) scale(0.92);
+            transition: opacity 0.22s ease, transform 0.22s ease;
+            -webkit-tap-highlight-color: transparent;
+        }
+        #instasave-scroll-top-btn.visible {
+            opacity: 1;
+            pointer-events: auto;
+            transform: translateY(0) scale(1);
+        }
+        #instasave-scroll-top-btn:active {
+            transform: scale(0.9);
+        }
+        @media (prefers-color-scheme: dark) {
+            #instasave-scroll-top-btn {
+                background: rgba(44, 44, 46, 0.85);
+                color: #f2f2f7;
+                border-color: rgba(255, 255, 255, 0.16);
+            }
+        }
+    `;
+    doc.head.appendChild(style);
+
+    const btn = doc.createElement('button');
+    btn.id = 'instasave-scroll-top-btn';
+    btn.type = 'button';
+    btn.setAttribute('aria-label', '맨 위로 이동');
+    btn.textContent = '↑';
+    doc.body.appendChild(btn);
+
+    // 스트림릿 버전별 내부 스크롤 컨테이너 모두 탐색
+    function getScrollContainers() {
+        return [
+            doc.querySelector('section[data-testid="stMain"]'),
+            doc.querySelector('div[data-testid="stAppViewContainer"]'),
+            doc.querySelector('section.main'),
+            doc.documentElement,
+            doc.body
+        ].filter(Boolean);
+    }
+
+    // 일정 거리 이상 스크롤 시 버튼 표시
+    function updateVisibility() {
+        const scrolled =
+            getScrollContainers().some(el => (el.scrollTop || 0) > 160) ||
+            (win.scrollY || 0) > 160;
+        btn.classList.toggle('visible', scrolled);
+    }
+
+    // capture: true로 내부 컨테이너 스크롤 이벤트까지 확실하게 감지
+    doc.addEventListener('scroll', updateVisibility, { passive: true, capture: true });
+    win.addEventListener('scroll', updateVisibility, { passive: true });
+
+    btn.addEventListener('click', () => {
+        getScrollContainers().forEach(el => {
+            try {
+                el.scrollTo({ top: 0, behavior: 'smooth' });
+            } catch (_) {
+                el.scrollTop = 0;
+            }
+        });
+        try {
+            win.scrollTo({ top: 0, behavior: 'smooth' });
+        } catch (_) {}
+    });
+})();
+</script>
+"""
+components.html(SCROLL_TOP_BTN_HTML, height=0)
