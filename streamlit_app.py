@@ -1,0 +1,497 @@
+"""
+InstaSave iOS - 깃허브 + 스트림릿(Streamlit Community Cloud) 올인원 웹 앱
+==========================================================================
+모바일(아이폰) 환경에 최적화된 인스타그램 릴스, 단일 사진, 다중 사진(캐러셀) 저장 앱입니다.
+
+[GitHub에 함께 만들어야 할 requirements.txt 내용]
+streamlit
+yt-dlp
+instaloader
+requests
+
+[선택: 인스타그램 차단(로그인 요구) 시 Streamlit Secrets 설정]
+Streamlit Cloud 대시보드 -> Settings -> Secrets에 아래와 같이 쿠키 텍스트를 넣으면
+클라우드 IP 제한을 우회할 수 있습니다:
+IG_COOKIES = '''
+# Netscape HTTP Cookie File 내용 붙여넣기
+'''
+"""
+
+import io
+import os
+import re
+import tempfile
+import zipfile
+from datetime import datetime
+from typing import Dict, List, Optional
+
+import instaloader
+import requests
+import streamlit as st
+import yt_dlp
+
+# ================= 1. 페이지 기본 설정 =================
+st.set_page_config(
+    page_title="InstaSave iOS",
+    page_icon="📥",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
+
+# ================= 2. iOS 스타일 커스텀 CSS =================
+IOS_CUSTOM_CSS = """
+<style>
+/* 모바일 화면 여백 최적화 */
+.block-container {
+    padding-top: 1.5rem !important;
+    padding-bottom: 3rem !important;
+    max-width: 520px !important;
+}
+
+/* 상단 기본 헤더 및 푸터 간소화 */
+#MainMenu {visibility: hidden;}
+footer {visibility: hidden;}
+header {background-color: transparent !important;}
+
+/* 인스타그램 시그니처 그라데이션 타이틀 */
+.ig-title {
+    font-size: 2rem;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    margin-bottom: 0.2rem;
+    text-align: center;
+}
+.ig-gradient-text {
+    background: linear-gradient(45deg, #f09433 0%, #e6683c 25%, #dc2743 50%, #cc2366 75%, #bc1888 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+}
+.ig-subtitle {
+    text-align: center;
+    font-size: 0.88rem;
+    opacity: 0.72;
+    margin-bottom: 1.4rem;
+}
+
+/* iOS 스타일 입력창 */
+div[data-testid="stTextInput"] input {
+    border-radius: 16px !important;
+    padding: 0.75rem 1rem !important;
+    font-size: 0.95rem !important;
+}
+
+/* 기본 버튼 (iOS 터치감 & 둥근 모서리) */
+div.stButton > button,
+div.stDownloadButton > button {
+    width: 100%;
+    border-radius: 16px !important;
+    padding: 0.72rem 1rem !important;
+    font-weight: 700 !important;
+    font-size: 0.95rem !important;
+    border: none !important;
+    transition: transform 0.12s ease, opacity 0.15s ease !important;
+}
+div.stButton > button:active,
+div.stDownloadButton > button:active {
+    transform: scale(0.97) !important;
+    opacity: 0.88 !important;
+}
+
+/* 메인 액션 버튼 (인스타 그라데이션) */
+div.stButton > button[kind="primary"] {
+    background: linear-gradient(45deg, #f09433 0%, #dc2743 50%, #bc1888 100%) !important;
+    color: #ffffff !important;
+    box-shadow: 0 6px 18px rgba(220, 39, 67, 0.25) !important;
+}
+
+/* 다운로드 버튼 (iOS 블루) */
+div.stDownloadButton > button {
+    background-color: #007AFF !important;
+    color: #ffffff !important;
+    box-shadow: 0 6px 16px rgba(0, 122, 255, 0.22) !important;
+}
+
+/* 카드 컨테이너 느낌 */
+.ios-card {
+    border-radius: 20px;
+    padding: 1rem 1.1rem;
+    border: 1px solid rgba(128, 128, 128, 0.18);
+    background-color: rgba(128, 128, 128, 0.06);
+    margin-bottom: 1rem;
+}
+.ios-badge {
+    display: inline-block;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 0.2rem 0.6rem;
+    border-radius: 999px;
+    background: rgba(225, 48, 108, 0.14);
+    color: #E1306C;
+}
+</style>
+"""
+st.markdown(IOS_CUSTOM_CSS, unsafe_allow_html=True)
+
+# ================= 3. 상수 및 정규식 =================
+IG_URL_REGEX = re.compile(
+    r"^https?://(www\.)?instagram\.com/(reel|reels|p|tv)/([A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+
+MOBILE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    ),
+    "Referer": "https://www.instagram.com/",
+}
+
+
+# ================= 4. 유틸리티 함수 =================
+def parse_instagram_url(raw_url: str) -> Optional[Dict[str, str]]:
+    """인스타그램 URL의 유효성을 검사하고 타입과 shortcode를 반환합니다."""
+    cleaned = raw_url.strip()
+    match = IG_URL_REGEX.match(cleaned)
+    if not match:
+        return None
+    raw_type = match.group(2).lower()
+    shortcode = match.group(3)
+    media_type = "reel" if raw_type in ("reel", "reels", "tv") else "photo"
+    return {"url": cleaned, "type": media_type, "shortcode": shortcode}
+
+
+def get_secret_cookie_file() -> Optional[str]:
+    """
+    Streamlit Cloud Secrets에 'IG_COOKIES'가 등록되어 있으면
+    임시 cookies.txt 파일을 생성해 경로를 반환합니다.
+    """
+    try:
+        cookie_text = st.secrets.get("IG_COOKIES", "")
+        if cookie_text and cookie_text.strip():
+            tmp = tempfile.NamedTemporaryFile(
+                mode="w", suffix=".txt", delete=False, encoding="utf-8"
+            )
+            tmp.write(cookie_text.strip())
+            tmp.close()
+            return tmp.name
+    except Exception:
+        pass
+    return None
+
+
+def download_media_bytes(url: str) -> bytes:
+    """
+    서버 측에서 인스타그램 CDN 미디어 바이트를 직접 다운로드합니다.
+    (아이폰 사파리의 CORS 차단 및 핫링크 제한을 완전히 우회합니다.)
+    """
+    resp = requests.get(url, headers=MOBILE_HEADERS, timeout=30)
+    resp.raise_for_status()
+    return resp.content
+
+
+def create_zip_archive(items: List[Dict], shortcode: str) -> bytes:
+    """다중 사진/영상(캐러셀)을 한 번에 저장할 수 있도록 ZIP 파일로 묶습니다."""
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for idx, item in enumerate(items, start=1):
+            ext = "mp4" if item["type"] == "video" else "jpg"
+            filename = f"InstaSave_{shortcode}_{idx}.{ext}"
+            zf.writestr(filename, item["bytes"])
+    zip_buffer.seek(0)
+    return zip_buffer.getvalue()
+
+
+# ================= 5. 미디어 추출 엔진 =================
+def extract_with_ytdlp(url: str, cookie_path: Optional[str] = None) -> Optional[Dict]:
+    """yt-dlp를 사용하여 릴스 및 동영상 게시물의 메타데이터와 원본 URL을 추출합니다."""
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "format": "best[ext=mp4]/best",
+        "http_headers": MOBILE_HEADERS,
+    }
+    if cookie_path and os.path.exists(cookie_path):
+        ydl_opts["cookiefile"] = cookie_path
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        if not info:
+            return None
+
+        raw_items = []
+        entries = info.get("entries")
+        if entries:
+            for entry in entries:
+                media_url = entry.get("url")
+                if not media_url:
+                    continue
+                ext = (entry.get("ext") or "").lower()
+                is_video = ext in ("mp4", "mov", "webm") or entry.get("vcodec") not in (None, "none")
+                raw_items.append({"url": media_url, "type": "video" if is_video else "image"})
+        else:
+            media_url = info.get("url")
+            if media_url:
+                ext = (info.get("ext") or "").lower()
+                is_video = ext in ("mp4", "mov", "webm") or info.get("vcodec") not in (None, "none")
+                raw_items.append({"url": media_url, "type": "video" if is_video else "image"})
+
+        if not raw_items:
+            return None
+
+        uploader = info.get("uploader_id") or info.get("uploader") or "instagram_user"
+        author = uploader if uploader.startswith("@") else f"@{uploader}"
+        caption = info.get("description") or info.get("title") or ""
+        width = info.get("width")
+        height = info.get("height")
+        meta = f"{width} × {height} · HD" if width and height else f"원본 HD · {len(raw_items)}개 항목"
+
+        return {
+            "author": author,
+            "caption": caption,
+            "meta": meta,
+            "raw_items": raw_items,
+        }
+
+
+def extract_with_instaloader(shortcode: str) -> Optional[Dict]:
+    """instaloader를 사용하여 단일 사진 및 다중 사진(캐러셀)을 추출합니다."""
+    loader = instaloader.Instaloader(
+        download_pictures=False,
+        download_videos=False,
+        download_video_thumbnails=False,
+        download_geotags=False,
+        download_comments=False,
+        save_metadata=False,
+        quiet=True,
+    )
+    post = instaloader.Post.from_shortcode(loader.context, shortcode)
+    raw_items = []
+
+    if post.typename == "GraphSidecar":
+        for node in post.get_sidecar_nodes():
+            if node.is_video and node.video_url:
+                raw_items.append({"url": node.video_url, "type": "video"})
+            elif node.display_url:
+                raw_items.append({"url": node.display_url, "type": "image"})
+    else:
+        if post.is_video and post.video_url:
+            raw_items.append({"url": post.video_url, "type": "video"})
+        elif post.url:
+            raw_items.append({"url": post.url, "type": "image"})
+
+    if not raw_items:
+        return None
+
+    return {
+        "author": f"@{post.owner_username}",
+        "caption": post.caption or "",
+        "meta": f"원본 HD · {len(raw_items)}개의 미디어" if len(raw_items) > 1 else "원본 HD",
+        "raw_items": raw_items,
+    }
+
+
+def fetch_instagram_post(parsed: Dict[str, str]) -> Dict:
+    """
+    URL 타입에 따라 yt-dlp와 instaloader를 순차적으로 시도하고,
+    추출된 모든 미디어의 실제 파일 바이트를 미리 확보합니다.
+    """
+    cookie_path = get_secret_cookie_file()
+    errors: List[str] = []
+    extracted = None
+
+    try:
+        # 릴스는 yt-dlp 우선, 게시물(/p/)은 instaloader 우선 시도
+        engines = (
+            [("yt-dlp", lambda: extract_with_ytdlp(parsed["url"], cookie_path)),
+             ("instaloader", lambda: extract_with_instaloader(parsed["shortcode"]))]
+            if parsed["type"] == "reel"
+            else [("instaloader", lambda: extract_with_instaloader(parsed["shortcode"])),
+                  ("yt-dlp", lambda: extract_with_ytdlp(parsed["url"], cookie_path))]
+        )
+
+        for name, engine_fn in engines:
+            try:
+                res = engine_fn()
+                if res:
+                    extracted = res
+                    break
+            except Exception as err:
+                errors.append(f"{name}: {err}")
+    finally:
+        # 임시 쿠키 파일 안전하게 삭제
+        if cookie_path and os.path.exists(cookie_path):
+            try:
+                os.remove(cookie_path)
+            except OSError:
+                pass
+
+    if not extracted:
+        raise RuntimeError(
+            "미디어를 가져오지 못했습니다. 비공개 계정이거나 인스타그램 서버에서 일시적으로 요청을 제한했을 수 있습니다."
+            f"\n\n[오류 상세]\n" + "\n".join(errors)
+        )
+
+    # 각 미디어 URL에서 실제 바이트 데이터 다운로드
+    downloaded_items = []
+    for item in extracted["raw_items"]:
+        media_bytes = download_media_bytes(item["url"])
+        downloaded_items.append(
+            {
+                "type": item["type"],
+                "bytes": media_bytes,
+            }
+        )
+
+    return {
+        "shortcode": parsed["shortcode"],
+        "url": parsed["url"],
+        "author": extracted["author"],
+        "caption": extracted["caption"],
+        "meta": extracted["meta"],
+        "items": downloaded_items,
+        "fetched_at": datetime.now().strftime("%H:%M"),
+    }
+
+
+# ================= 6. 세션 상태 초기화 =================
+if "current_result" not in st.session_state:
+    st.session_state.current_result = None
+if "history" not in st.session_state:
+    st.session_state.history = []
+
+
+# ================= 7. 메인 UI 렌더링 =================
+st.markdown(
+    """
+    <div class="ig-title">Insta<span class="ig-gradient-text">Save</span></div>
+    <div class="ig-subtitle">아이폰 Safari 최적화 · 인스타 릴스 & 사진 고화질 저장</div>
+    """,
+    unsafe_allow_html=True,
+)
+
+# 링크 입력 영역
+url_input = st.text_input(
+    label="인스타그램 링크",
+    placeholder="https://www.instagram.com/reel/... 붙여넣기",
+    label_visibility="collapsed",
+)
+
+col1, col2 = st.columns([3, 1])
+with col1:
+    fetch_clicked = st.button("🔍 미디어 불러오기", type="primary")
+with col2:
+    if st.button("초기화"):
+        st.session_state.current_result = None
+        st.rerun()
+
+# 불러오기 버튼 클릭 처리
+if fetch_clicked:
+    if not url_input.strip():
+        st.warning("인스타그램 릴스 또는 게시물 링크를 먼저 붙여넣어 주세요.")
+    else:
+        parsed_url = parse_instagram_url(url_input)
+        if not parsed_url:
+            st.error("올바른 인스타그램 링크가 아닙니다. (/reel/ 또는 /p/ 주소인지 확인해 주세요.)")
+        else:
+            with st.spinner("인스타그램에서 고화질 원본을 추출하는 중..."):
+                try:
+                    result_data = fetch_instagram_post(parsed_url)
+                    st.session_state.current_result = result_data
+
+                    # 최근 기록 추가 (중복 제거, 최대 10개 유지)
+                    st.session_state.history = [
+                        h for h in st.session_state.history if h["url"] != result_data["url"]
+                    ]
+                    st.session_state.history.insert(
+                        0,
+                        {
+                            "url": result_data["url"],
+                            "author": result_data["author"],
+                            "meta": result_data["meta"],
+                            "fetched_at": result_data["fetched_at"],
+                        },
+                    )
+                    st.session_state.history = st.session_state.history[:10]
+                    st.success("추출 완료! 아래에서 미리보기 및 저장을 진행하세요.")
+                except Exception as exc:
+                    st.error(str(exc))
+
+# ================= 8. 결과 미리보기 및 다운로드 =================
+res = st.session_state.current_result
+if res:
+    st.markdown("---")
+    media_count = len(res["items"])
+    badge_label = "REELS 🎬" if media_count == 1 and res["items"][0]["type"] == "video" else f"MEDIA ({media_count})"
+
+    st.markdown(
+        f"""
+        <div class="ios-card">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+                <div>
+                    <div style="font-weight:700; font-size:1rem;">{res['author']}</div>
+                    <div style="font-size:0.78rem; opacity:0.65;">{res['meta']}</div>
+                </div>
+                <span class="ios-badge">{badge_label}</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # 다중 항목일 경우 전체 ZIP 다운로드 버튼 제공
+    if media_count > 1:
+        zip_bytes = create_zip_archive(res["items"], res["shortcode"])
+        st.download_button(
+            label=f"📦 전체 {media_count}개 한 번에 저장 (.ZIP)",
+            data=zip_bytes,
+            file_name=f"InstaSave_{res['shortcode']}_all.zip",
+            mime="application/zip",
+            key=f"dl_zip_{res['shortcode']}",
+        )
+
+    # 개별 미디어 렌더링 및 다운로드 버튼
+    for idx, item in enumerate(res["items"], start=1):
+        if media_count > 1:
+            st.caption(f"항목 {idx} / {media_count}")
+
+        if item["type"] == "video":
+            st.video(item["bytes"])
+            st.download_button(
+                label=f"⬇️ 릴스/영상 고화질 저장 ({idx})" if media_count > 1 else "⬇️ 릴스 고화질 저장 (MP4)",
+                data=item["bytes"],
+                file_name=f"InstaSave_{res['shortcode']}_{idx}.mp4",
+                mime="video/mp4",
+                key=f"dl_vid_{res['shortcode']}_{idx}",
+            )
+        else:
+            st.image(item["bytes"], use_container_width=True)
+            st.download_button(
+                label=f"⬇️ 사진 고화질 저장 ({idx})" if media_count > 1 else "⬇️ 사진 고화질 저장 (JPG)",
+                data=item["bytes"],
+                file_name=f"InstaSave_{res['shortcode']}_{idx}.jpg",
+                mime="image/jpeg",
+                key=f"dl_img_{res['shortcode']}_{idx}",
+            )
+
+    # 캡션 복사 영역 (Streamlit st.code의 우측 상단 원터치 복사 기능 활용)
+    if res["caption"]:
+        with st.expander("📝 게시물 캡션 보기 / 복사"):
+            st.code(res["caption"], language=None)
+
+# ================= 9. 아이폰 사진첩 저장 가이드 & 최근 기록 =================
+st.markdown("---")
+with st.expander(" 아이폰 사진 앱(갤러리)에 저장하는 방법"):
+    st.markdown(
+        """
+        1. 파란색 **저장 버튼**을 누른 뒤 팝업에서 **'다운로드'**를 탭하세요.
+        2. Safari 주소창 옆의 **파란색 아래 화살표(⬇️) → 다운로드**를 엽니다.
+        3. 받은 파일 선택 → 왼쪽 하단 **공유(⬆️) → '비디오 저장' 또는 '이미지 저장'**을 누르면 아이폰 사진 앱에 바로 저장됩니다!
+        4. **앱처럼 쓰기**: Safari 하단 공유(⬆️) → **'홈 화면에 추가'**를 해두면 앱 아이콘으로 바로 열 수 있습니다.
+        """
+    )
+
+if st.session_state.history:
+    with st.expander(f"📂 이번 세션 최근 기록 ({len(st.session_state.history)})"):
+        for h in st.session_state.history:
+            st.markdown(f"- **{h['author']}** ({h['meta']}) · `{h['fetched_at']}`  \n  {h['url']}")
