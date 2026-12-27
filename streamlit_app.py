@@ -28,6 +28,7 @@ from typing import Dict, List, Optional
 import instaloader
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 import yt_dlp
 
 # ================= 1. 페이지 기본 설정 =================
@@ -359,6 +360,14 @@ if "current_result" not in st.session_state:
     st.session_state.current_result = None
 if "history" not in st.session_state:
     st.session_state.history = []
+if "url_input" not in st.session_state:
+    st.session_state.url_input = ""
+
+
+def reset_all():
+    """입력창과 현재 불러온 미디어 결과를 모두 초기화합니다."""
+    st.session_state.url_input = ""
+    st.session_state.current_result = None
 
 
 # ================= 7. 메인 UI 렌더링 =================
@@ -375,15 +384,135 @@ url_input = st.text_input(
     label="인스타그램 링크",
     placeholder="https://www.instagram.com/reel/... 붙여넣기",
     label_visibility="collapsed",
+    key="url_input",
 )
 
-col1, col2 = st.columns([3, 1])
-with col1:
-    fetch_clicked = st.button("🔍 미디어 불러오기", type="primary")
-with col2:
-    if st.button("초기화"):
-        st.session_state.current_result = None
-        st.rerun()
+# 아이폰 모바일에서도 가로로 나란히 유지되는 [붙여넣기] / [지우기] 툴바
+CLIPBOARD_TOOLBAR_HTML = """
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+  body { background: transparent; overflow: hidden; }
+  .toolbar {
+      display: flex;
+      gap: 8px;
+      width: 100%;
+      padding: 2px 0;
+  }
+  .ios-tool-btn {
+      flex: 1;
+      height: 44px;
+      border-radius: 14px;
+      border: 1px solid rgba(128, 128, 128, 0.22);
+      background: rgba(128, 128, 128, 0.12);
+      color: #1c1c1e;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      -webkit-tap-highlight-color: transparent;
+      transition: transform 0.12s ease, opacity 0.15s ease;
+  }
+  .ios-tool-btn:active {
+      transform: scale(0.96);
+      opacity: 0.78;
+  }
+  .btn-paste {
+      background: rgba(0, 122, 255, 0.12);
+      border-color: rgba(0, 122, 255, 0.25);
+      color: #007AFF;
+  }
+  .btn-clear {
+      background: rgba(255, 59, 48, 0.10);
+      border-color: rgba(255, 59, 48, 0.22);
+      color: #FF3B30;
+  }
+  @media (prefers-color-scheme: dark) {
+      .ios-tool-btn { color: #f2f2f7; }
+      .btn-paste { background: rgba(10, 132, 255, 0.22); color: #64D2FF; }
+      .btn-clear { background: rgba(255, 69, 58, 0.20); color: #FF6961; }
+  }
+</style>
+
+<div class="toolbar">
+  <button id="pasteBtn" class="ios-tool-btn btn-paste" type="button">📋 붙여넣기</button>
+  <button id="clearBtn" class="ios-tool-btn btn-clear" type="button">✕ 지우기</button>
+</div>
+
+<script>
+  // 부모 프레임(Streamlit)의 URL 입력창 탐색
+  function getUrlInput() {
+      const doc = window.parent.document;
+      return (
+          doc.querySelector('input[aria-label="인스타그램 링크"]') ||
+          doc.querySelector('div[data-testid="stTextInput"] input')
+      );
+  }
+
+  // React 제어 입력창 값을 안전하게 변경하고 Streamlit 상태와 즉시 동기화
+  function setStreamlitInputValue(value) {
+      const input = getUrlInput();
+      if (!input) return false;
+
+      const nativeSetter = Object.getOwnPropertyDescriptor(
+          window.parent.HTMLInputElement.prototype,
+          'value'
+      ).set;
+
+      input.focus();
+      nativeSetter.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Enter',
+          code: 'Enter',
+          keyCode: 13,
+          which: 13,
+          bubbles: true
+      }));
+      input.blur();
+      return true;
+  }
+
+  const pasteBtn = document.getElementById('pasteBtn');
+  const clearBtn = document.getElementById('clearBtn');
+
+  // 원터치 붙여넣기 (iOS Safari는 버튼 위에 '붙여넣기' 확인 팝업이 뜸)
+  pasteBtn.addEventListener('click', async () => {
+      try {
+          const text = await navigator.clipboard.readText();
+          if (text && text.trim()) {
+              setStreamlitInputValue(text.trim());
+              pasteBtn.textContent = '✅ 붙여넣기 완료';
+          } else {
+              pasteBtn.textContent = '클립보드 비어있음';
+          }
+      } catch (err) {
+          // 권한 거부 시 입력창에 바로 포커스
+          const input = getUrlInput();
+          if (input) input.focus();
+          pasteBtn.textContent = '입력창을 길게 눌러주세요';
+      }
+      setTimeout(() => { pasteBtn.textContent = '📋 붙여넣기'; }, 1600);
+  });
+
+  // 원터치 지우기
+  clearBtn.addEventListener('click', () => {
+      setStreamlitInputValue('');
+      clearBtn.textContent = '🧹 지움';
+      setTimeout(() => { clearBtn.textContent = '✕ 지우기'; }, 1200);
+  });
+</script>
+"""
+components.html(CLIPBOARD_TOOLBAR_HTML, height=52)
+
+# 메인 액션 버튼 (모바일 전체 너비 적용)
+fetch_clicked = st.button("🔍 미디어 불러오기", type="primary", use_container_width=True)
+
+if st.session_state.current_result:
+    st.button("🔄 결과 화면 초기화", on_click=reset_all, use_container_width=True)
 
 # 불러오기 버튼 클릭 처리
 if fetch_clicked:
