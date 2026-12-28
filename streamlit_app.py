@@ -10,20 +10,27 @@ instaloader
 requests
 
 [선택: 인스타그램 차단(로그인 요구) 시 Streamlit Secrets 설정]
-Streamlit Cloud 대시보드 -> Settings -> Secrets에 아래와 같이 쿠키 텍스트를 넣으면
-클라우드 IP 제한을 우회할 수 있습니다:
+Streamlit Cloud 대시보드 -> Settings -> Secrets에 아래 둘 중 하나를 넣으면
+클라우드 IP 제한 및 연령 제한 게시물도 우회할 수 있습니다 (부계정 권장):
+
+# 방법 1 (가장 간단 - 추천):
+IG_SESSIONID = "여기에_인스타_sessionid_값_붙여넣기"
+
+# 방법 2 (Netscape 쿠키 파일 전체):
 IG_COOKIES = '''
 # Netscape HTTP Cookie File 내용 붙여넣기
 '''
 """
 
+import html
 import io
+import json
 import os
 import re
 import tempfile
 import zipfile
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import instaloader
 import requests
@@ -161,23 +168,52 @@ def parse_instagram_url(raw_url: str) -> Optional[Dict[str, str]]:
     return {"url": cleaned, "type": media_type, "shortcode": shortcode}
 
 
-def get_secret_cookie_file() -> Optional[str]:
+def get_secret_auth() -> Tuple[Optional[str], Optional[str]]:
     """
-    Streamlit Cloud Secrets에 'IG_COOKIES'가 등록되어 있으면
-    임시 cookies.txt 파일을 생성해 경로를 반환합니다.
+    Streamlit Cloud Secrets에서 인스타그램 인증 정보(IG_COOKIES 또는 IG_SESSIONID)를 읽어
+    (임시 cookies.txt 경로, sessionid 문자열) 튜플을 반환합니다.
     """
+    cookie_path: Optional[str] = None
+    sessionid: Optional[str] = None
+
     try:
-        cookie_text = st.secrets.get("IG_COOKIES", "")
-        if cookie_text and cookie_text.strip():
+        raw_sessionid = str(st.secrets.get("IG_SESSIONID", "")).strip()
+        raw_cookies = str(st.secrets.get("IG_COOKIES", "")).strip()
+
+        if raw_sessionid:
+            sessionid = raw_sessionid
+
+        # IG_COOKIES가 있으면 임시 파일로 저장하고, 내부에서 sessionid도 함께 추출
+        if raw_cookies:
             tmp = tempfile.NamedTemporaryFile(
                 mode="w", suffix=".txt", delete=False, encoding="utf-8"
             )
-            tmp.write(cookie_text.strip())
+            tmp.write(raw_cookies)
             tmp.close()
-            return tmp.name
+            cookie_path = tmp.name
+
+            if not sessionid:
+                for line in raw_cookies.splitlines():
+                    parts = line.strip().split("\t")
+                    if len(parts) >= 7 and parts[5] == "sessionid" and parts[6]:
+                        sessionid = parts[6].strip()
+                        break
+
+        # IG_SESSIONID만 등록된 경우 yt-dlp에서도 쓸 수 있도록 최소 cookies.txt 자동 생성
+        elif sessionid:
+            tmp = tempfile.NamedTemporaryFile(
+                mode="w", suffix=".txt", delete=False, encoding="utf-8"
+            )
+            tmp.write(
+                "# Netscape HTTP Cookie File\n"
+                f".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\t{sessionid}\n"
+            )
+            tmp.close()
+            cookie_path = tmp.name
     except Exception:
         pass
-    return None
+
+    return cookie_path, sessionid
 
 
 def download_media_bytes(url: str) -> bytes:
@@ -255,7 +291,7 @@ def extract_with_ytdlp(url: str, cookie_path: Optional[str] = None) -> Optional[
         }
 
 
-def extract_with_instaloader(shortcode: str) -> Optional[Dict]:
+def extract_with_instaloader(shortcode: str, sessionid: Optional[str] = None) -> Optional[Dict]:
     """instaloader를 사용하여 단일 사진 및 다중 사진(캐러셀)을 추출합니다."""
     loader = instaloader.Instaloader(
         download_pictures=False,
@@ -266,6 +302,13 @@ def extract_with_instaloader(shortcode: str) -> Optional[Dict]:
         save_metadata=False,
         quiet=True,
     )
+
+    # Secrets에 sessionid가 있으면 인증 쿠키 주입 (연령/로그인 제한 우회)
+    if sessionid:
+        loader.context._session.cookies.set(
+            "sessionid", sessionid, domain=".instagram.com"
+        )
+
     post = instaloader.Post.from_shortcode(loader.context, shortcode)
     raw_items = []
 
@@ -292,23 +335,135 @@ def extract_with_instaloader(shortcode: str) -> Optional[Dict]:
     }
 
 
+def _extract_json_object(text: str, key: str) -> Optional[Dict]:
+    """HTML/JS 문자열 안에서 특정 키에 해당하는 JSON 객체를 안전하게 디코딩합니다."""
+    marker = f'"{key}":'
+    idx = text.find(marker)
+    if idx == -1:
+        return None
+    start = text.find("{", idx + len(marker))
+    if start == -1:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(text, start)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def extract_with_embed(shortcode: str, sessionid: Optional[str] = None) -> Optional[Dict]:
+    """
+    인스타그램 공식 임베드 페이지(/embed/captioned/)를 파싱하여
+    일반 API 차단을 우회해 사진/캐러셀/영상을 추출합니다.
+    """
+    embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": "https://www.instagram.com/",
+    }
+    cookies = {"sessionid": sessionid} if sessionid else None
+
+    resp = requests.get(embed_url, headers=headers, cookies=cookies, timeout=20)
+    resp.raise_for_status()
+    page_html = resp.text
+
+    raw_items: List[Dict[str, str]] = []
+    author = "@instagram_user"
+    caption = ""
+
+    # 1차: 임베드 페이지 내장 JSON(shortcode_media) 파싱 시도
+    normalized = page_html.replace('\\"', '"').replace("\\/", "/")
+    media_obj = _extract_json_object(normalized, "shortcode_media")
+
+    if media_obj:
+        owner = media_obj.get("owner") or {}
+        if owner.get("username"):
+            author = f"@{owner['username']}"
+
+        caption_edges = (
+            media_obj.get("edge_media_to_caption", {}).get("edges") or []
+        )
+        if caption_edges:
+            caption = caption_edges[0].get("node", {}).get("text", "")
+
+        sidecar_edges = (
+            media_obj.get("edge_sidecar_to_children", {}).get("edges") or []
+        )
+        if sidecar_edges:
+            for edge in sidecar_edges:
+                node = edge.get("node") or {}
+                if node.get("is_video") and node.get("video_url"):
+                    raw_items.append({"url": node["video_url"], "type": "video"})
+                elif node.get("display_url"):
+                    raw_items.append({"url": node["display_url"], "type": "image"})
+        else:
+            if media_obj.get("is_video") and media_obj.get("video_url"):
+                raw_items.append({"url": media_obj["video_url"], "type": "video"})
+            elif media_obj.get("display_url"):
+                raw_items.append({"url": media_obj["display_url"], "type": "image"})
+
+    # 2차: JSON이 숨겨진 경우 임베드 HTML의 미디어 태그 직접 추출
+    if not raw_items:
+        user_match = re.search(
+            r'class="UsernameText"[^>]*>([^<]+)<', page_html
+        )
+        if user_match:
+            author = f"@{html.unescape(user_match.group(1)).strip()}"
+
+        vid_match = re.search(r'<video[^>]+src="([^"]+)"', page_html)
+        if vid_match:
+            raw_items.append({"url": html.unescape(vid_match.group(1)), "type": "video"})
+        else:
+            img_match = re.search(
+                r'<img[^>]*class="[^"]*EmbeddedMediaImage[^"]*"[^>]*src="([^"]+)"',
+                page_html,
+            ) or re.search(
+                r'<img[^>]*src="([^"]+)"[^>]*class="[^"]*EmbeddedMediaImage[^"]*"',
+                page_html,
+            )
+            if img_match:
+                raw_items.append(
+                    {"url": html.unescape(img_match.group(1)), "type": "image"}
+                )
+
+    if not raw_items:
+        return None
+
+    return {
+        "author": author,
+        "caption": caption,
+        "meta": f"원본 HD · {len(raw_items)}개의 미디어" if len(raw_items) > 1 else "원본 HD (Embed)",
+        "raw_items": raw_items,
+    }
+
+
 def fetch_instagram_post(parsed: Dict[str, str]) -> Dict:
     """
-    URL 타입에 따라 yt-dlp와 instaloader를 순차적으로 시도하고,
+    URL 타입에 따라 yt-dlp, instaloader, Embed 우회 파싱을 순차적으로 시도하고,
     추출된 모든 미디어의 실제 파일 바이트를 미리 확보합니다.
     """
-    cookie_path = get_secret_cookie_file()
+    cookie_path, sessionid = get_secret_auth()
     errors: List[str] = []
     extracted = None
 
     try:
-        # 릴스는 yt-dlp 우선, 게시물(/p/)은 instaloader 우선 시도
+        # 릴스는 yt-dlp 우선, 사진 게시물(/p/)은 instaloader -> embed -> yt-dlp 순으로 시도
         engines = (
-            [("yt-dlp", lambda: extract_with_ytdlp(parsed["url"], cookie_path)),
-             ("instaloader", lambda: extract_with_instaloader(parsed["shortcode"]))]
+            [
+                ("yt-dlp", lambda: extract_with_ytdlp(parsed["url"], cookie_path)),
+                ("instaloader", lambda: extract_with_instaloader(parsed["shortcode"], sessionid)),
+                ("embed", lambda: extract_with_embed(parsed["shortcode"], sessionid)),
+            ]
             if parsed["type"] == "reel"
-            else [("instaloader", lambda: extract_with_instaloader(parsed["shortcode"])),
-                  ("yt-dlp", lambda: extract_with_ytdlp(parsed["url"], cookie_path))]
+            else [
+                ("instaloader", lambda: extract_with_instaloader(parsed["shortcode"], sessionid)),
+                ("embed", lambda: extract_with_embed(parsed["shortcode"], sessionid)),
+                ("yt-dlp", lambda: extract_with_ytdlp(parsed["url"], cookie_path)),
+            ]
         )
 
         for name, engine_fn in engines:
@@ -328,9 +483,20 @@ def fetch_instagram_post(parsed: Dict[str, str]) -> Dict:
                 pass
 
     if not extracted:
+        err_text = "\n".join(errors)
+        extra_tip = ""
+        if not sessionid and (
+            "isn't available to everyone" in err_text
+            or "login" in err_text.lower()
+            or "401" in err_text
+        ):
+            extra_tip = (
+                "\n\n💡 이 게시물은 연령·로그인 제한이 걸려 있습니다. "
+                "Streamlit 설정(Secrets)에 인스타 부계정의 `IG_SESSIONID`를 등록하면 불러올 수 있습니다."
+            )
         raise RuntimeError(
             "미디어를 가져오지 못했습니다. 비공개 계정이거나 인스타그램 서버에서 일시적으로 요청을 제한했을 수 있습니다."
-            f"\n\n[오류 상세]\n" + "\n".join(errors)
+            f"{extra_tip}\n\n[오류 상세]\n{err_text}"
         )
 
     # 각 미디어 URL에서 실제 바이트 데이터 다운로드
