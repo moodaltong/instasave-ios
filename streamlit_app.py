@@ -49,10 +49,30 @@ st.set_page_config(
 # ================= 2. iOS 스타일 커스텀 CSS =================
 IOS_CUSTOM_CSS = """
 <style>
+/* iOS Safari 중첩 스크롤 충돌 완화 (우측 스크롤바 드래그 및 터치 스크롤 개선) */
+html, body {
+    height: auto !important;
+    min-height: 100% !important;
+    overflow-y: auto !important;
+    overflow-x: hidden !important;
+    -webkit-overflow-scrolling: touch !important;
+    scroll-behavior: smooth !important;
+}
+.stApp,
+div[data-testid="stAppViewContainer"],
+section[data-testid="stMain"],
+section.main {
+    position: static !important;
+    height: auto !important;
+    min-height: 100% !important;
+    max-height: none !important;
+    overflow: visible !important;
+}
+
 /* 모바일 화면 여백 최적화 */
 .block-container {
     padding-top: 1.5rem !important;
-    padding-bottom: 3rem !important;
+    padding-bottom: 5.5rem !important;
     max-width: 520px !important;
 }
 
@@ -135,6 +155,49 @@ div.stDownloadButton > button {
     border-radius: 999px;
     background: rgba(225, 48, 108, 0.14);
     color: #E1306C;
+}
+
+/* 맨 위로 플로팅 버튼 (메인 DOM 직접 렌더링으로 100% 노출 보장) */
+#instasave-scroll-top-btn {
+    position: fixed;
+    right: 16px;
+    bottom: 92px;
+    z-index: 999999;
+    width: 46px;
+    height: 46px;
+    border-radius: 50%;
+    border: 1px solid rgba(128, 128, 128, 0.28);
+    background: rgba(255, 255, 255, 0.88);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: #1c1c1e !important;
+    text-decoration: none !important;
+    font-size: 20px;
+    font-weight: 800;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+    transition: opacity 0.22s ease, transform 0.22s ease;
+    -webkit-tap-highlight-color: transparent;
+}
+#instasave-scroll-top-btn.is-hidden {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(12px) scale(0.92);
+}
+#instasave-scroll-top-btn:active {
+    transform: scale(0.9);
+}
+@media (prefers-color-scheme: dark) {
+    #instasave-scroll-top-btn {
+        background: rgba(44, 44, 46, 0.9);
+        color: #f2f2f7 !important;
+        border-color: rgba(255, 255, 255, 0.18);
+    }
 }
 </style>
 """
@@ -539,6 +602,7 @@ def reset_all():
 # ================= 7. 메인 UI 렌더링 =================
 st.markdown(
     """
+    <div id="instasave-top"></div>
     <div class="ig-title">Insta<span class="ig-gradient-text">Save</span></div>
     <div class="ig-subtitle">아이폰 Safari 최적화 · 인스타 릴스 & 사진 고화질 저장</div>
     """,
@@ -792,106 +856,63 @@ if st.session_state.history:
             st.markdown(f"- **{h['author']}** ({h['meta']}) · `{h['fetched_at']}`  \n  {h['url']}")
 
 # ================= 10. 맨 위로 플로팅 버튼 =================
-SCROLL_TOP_BTN_HTML = """
+# iframe 없이 메인 DOM에 직접 배치하여 모바일 Safari에서도 확실하게 렌더링
+st.markdown(
+    '<a id="instasave-scroll-top-btn" href="#instasave-top" aria-label="맨 위로 이동">↑</a>',
+    unsafe_allow_html=True,
+)
+
+# 최상단 앵커(#instasave-top) 가시성 감지 및 부드러운 최상단 이동 보조 스크립트
+SCROLL_TOP_HELPER_HTML = """
 <script>
 (function () {
     const doc = window.parent.document;
     const win = window.parent;
+    const btn = doc.getElementById('instasave-scroll-top-btn');
+    const topAnchor = doc.getElementById('instasave-top');
+    if (!btn || !topAnchor) return;
 
-    // 스트림릿 재실행 시 버튼 중복 생성 방지
-    if (doc.getElementById('instasave-scroll-top-btn')) return;
-
-    // iOS 글래스 스타일 주입 (우측 하단 스트림릿 배지 위쪽에 배치)
-    const style = doc.createElement('style');
-    style.id = 'instasave-scroll-top-style';
-    style.textContent = `
-        #instasave-scroll-top-btn {
-            position: fixed;
-            right: 18px;
-            bottom: 84px;
-            z-index: 99999;
-            width: 46px;
-            height: 46px;
-            border-radius: 50%;
-            border: 1px solid rgba(128, 128, 128, 0.25);
-            background: rgba(255, 255, 255, 0.85);
-            backdrop-filter: blur(12px);
-            -webkit-backdrop-filter: blur(12px);
-            color: #1c1c1e;
-            font-size: 20px;
-            font-weight: 700;
-            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.16);
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            opacity: 0;
-            pointer-events: none;
-            transform: translateY(12px) scale(0.92);
-            transition: opacity 0.22s ease, transform 0.22s ease;
-            -webkit-tap-highlight-color: transparent;
+    // 최상단 영역이 화면에 보이면 버튼 숨김, 아래로 내리면 자동 표시
+    if ('IntersectionObserver' in win) {
+        if (win.__instasaveTopObserver) {
+            win.__instasaveTopObserver.disconnect();
         }
-        #instasave-scroll-top-btn.visible {
-            opacity: 1;
-            pointer-events: auto;
-            transform: translateY(0) scale(1);
-        }
-        #instasave-scroll-top-btn:active {
-            transform: scale(0.9);
-        }
-        @media (prefers-color-scheme: dark) {
-            #instasave-scroll-top-btn {
-                background: rgba(44, 44, 46, 0.85);
-                color: #f2f2f7;
-                border-color: rgba(255, 255, 255, 0.16);
-            }
-        }
-    `;
-    doc.head.appendChild(style);
-
-    const btn = doc.createElement('button');
-    btn.id = 'instasave-scroll-top-btn';
-    btn.type = 'button';
-    btn.setAttribute('aria-label', '맨 위로 이동');
-    btn.textContent = '↑';
-    doc.body.appendChild(btn);
-
-    // 스트림릿 버전별 내부 스크롤 컨테이너 모두 탐색
-    function getScrollContainers() {
-        return [
-            doc.querySelector('section[data-testid="stMain"]'),
-            doc.querySelector('div[data-testid="stAppViewContainer"]'),
-            doc.querySelector('section.main'),
-            doc.documentElement,
-            doc.body
-        ].filter(Boolean);
+        const observer = new win.IntersectionObserver(
+            (entries) => {
+                const isAtTop = entries[0] && entries[0].isIntersecting;
+                btn.classList.toggle('is-hidden', isAtTop);
+            },
+            { threshold: 0.05 }
+        );
+        observer.observe(topAnchor);
+        win.__instasaveTopObserver = observer;
     }
 
-    // 일정 거리 이상 스크롤 시 버튼 표시
-    function updateVisibility() {
-        const scrolled =
-            getScrollContainers().some(el => (el.scrollTop || 0) > 160) ||
-            (win.scrollY || 0) > 160;
-        btn.classList.toggle('visible', scrolled);
-    }
+    // 클릭 시 모든 스크롤 컨테이너와 최상단 앵커를 부드럽게 맨 위로 이동
+    btn.onclick = (e) => {
+        e.preventDefault();
+        try {
+            topAnchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } catch (_) {}
 
-    // capture: true로 내부 컨테이너 스크롤 이벤트까지 확실하게 감지
-    doc.addEventListener('scroll', updateVisibility, { passive: true, capture: true });
-    win.addEventListener('scroll', updateVisibility, { passive: true });
-
-    btn.addEventListener('click', () => {
-        getScrollContainers().forEach(el => {
-            try {
-                el.scrollTo({ top: 0, behavior: 'smooth' });
-            } catch (_) {
-                el.scrollTop = 0;
-            }
-        });
         try {
             win.scrollTo({ top: 0, behavior: 'smooth' });
-        } catch (_) {}
-    });
+        } catch (_) {
+            win.scrollTo(0, 0);
+        }
+
+        // 혹시 남아있는 내부 스크롤 컨테이너가 있다면 함께 최상단으로 초기화
+        doc.querySelectorAll('section, div').forEach((el) => {
+            if (el.scrollTop > 0) {
+                try {
+                    el.scrollTo({ top: 0, behavior: 'smooth' });
+                } catch (_) {
+                    el.scrollTop = 0;
+                }
+            }
+        });
+    };
 })();
 </script>
 """
-components.html(SCROLL_TOP_BTN_HTML, height=0)
+components.html(SCROLL_TOP_HELPER_HTML, height=1)
